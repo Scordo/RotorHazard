@@ -1766,22 +1766,47 @@ def check_win_fastest_consecutive(raceObj, consecutivesCount, **kwargs):
     elif 'at_finish' in kwargs:
         leaderboard = raceObj.results['by_consecutives']
         if len(leaderboard) > 1:
-            fast_consecutives = leaderboard[0]['consecutives_raw']
+            leader = leaderboard[0]
+            fast_consecutives = leader['consecutives_raw']
 
             if fast_consecutives and fast_consecutives > 0: # must have recorded time (otherwise impossible to set bounds)
                 race_format = raceObj.format
-                max_node_consideration = 0
+                chaser_consideration = 0
+                leader_consideration = 0
+                leader_can_add_lap = False
                 for node in raceObj.node_laps:
                     crossings = [lap for lap in raceObj.node_laps[node] if not lap.deleted]
                     # the first crossing is only a lap with a first-lap start
                     laps = crossings if race_format.start_behavior == StartBehavior.FIRST_LAP else crossings[1:]
-                    # the lap in progress completes a set together with the laps before it
-                    prior_count = consecutivesCount - 1
-                    if crossings and len(laps) >= prior_count:
-                        prior_time = sum(lap.lap_time for lap in laps[len(laps) - prior_count:])
+                    if not crossings:
+                        continue
+
+                    # laps in this pilot's set once the lap in progress is done
+                    set_size = min(len(laps) + 1, consecutivesCount)
+                    if set_size > leader['consecutives_base']:
+                        # a bigger set ranks higher whatever its time
+                        if node != leader['node']:
+                            return {'status': WinStatus.NONE} # decided at end of race
+                        leader_can_add_lap = True
+                    elif set_size == leader['consecutives_base']:
+                        prior_time = sum(lap.lap_time for lap in laps[len(laps) - (set_size - 1):])
                         time_in_lap = (race_format.race_time_sec * 1000) - crossings[-1].lap_time_stamp
-                        max_node_consideration = max(max_node_consideration,
-                                                     fast_consecutives - prior_time - time_in_lap)
+                        consideration = fast_consecutives - prior_time - time_in_lap
+                        if node == leader['node']:
+                            leader_consideration = consideration
+                        else:
+                            chaser_consideration = max(chaser_consideration, consideration)
+
+                max_node_consideration = 0
+                if chaser_consideration > 0:
+                    # the leader can answer with the lap in progress
+                    if leader_can_add_lap:
+                        return {'status': WinStatus.NONE}
+                    max_node_consideration = max(chaser_consideration, leader_consideration)
+
+                # laps after the grace period do not count; stopping the race then declares the winner
+                if race_format.lap_grace_sec > -1 and max_node_consideration > race_format.lap_grace_sec * 1000:
+                    return {'status': WinStatus.NONE}
 
                 return {
                     'status': WinStatus.NONE,

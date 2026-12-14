@@ -45,6 +45,7 @@ from eventmanager import Evt
 from Database import LapSource
 from RHRace import RaceStatus
 import RHRace
+import RHUtils
 import Results
 import frequencies
 import calibration
@@ -1449,49 +1450,89 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(text, 'Laps  place  done')
 
 class FastestConsecutiveFinishTest(unittest.TestCase):
-    '''How long to wait at the end of the race before a fastest-3-consecutive winner is declared.'''
+    '''What happens when the race time runs out with a fastest-3-consecutive win condition: wait the
+    given time and then declare the winner, or leave the decision to the end of the race (None).'''
 
     RACE_TIME_SEC = 60
-    LEADER_TIME = 45000
+    LEADER = (1000, 16000, 31000, 46000)  # holeshot and three laps: 45 s
 
-    def wait_for(self, *crossings, start_behavior=RHRace.StartBehavior.HOLESHOT, deleted=()):
-        '''Wait in ms, for one seat with crossings at the given race times (ms).'''
-        laps = []
-        previous = 0
-        for time_stamp in crossings:
-            is_deleted = time_stamp in deleted
-            laps.append(RHRace.Crossing(lap_time_stamp=time_stamp, lap_time=time_stamp - previous,
-                                        deleted=is_deleted))
-            if not is_deleted:
-                previous = time_stamp
+    @classmethod
+    def setUpClass(cls):
+        server.rh_program_initialize(reg_endpoints_flag=False)
+
+    def wait_for(self, *seats, start_behavior=RHRace.StartBehavior.HOLESHOT, grace=-1, deleted=()):
+        '''Each seat is the race times (ms) of its crossings; the leaderboard is the real one.'''
+        node_laps = {}
+        for seat, crossings in enumerate(seats):
+            node_laps[seat] = []
+            previous = 0
+            lap_number = 0
+            for time_stamp in crossings:
+                is_deleted = (seat, time_stamp) in deleted
+                node_laps[seat].append(RHRace.Crossing(lap_number=None if is_deleted else lap_number,
+                    lap_time_stamp=time_stamp, lap_time=time_stamp - previous, deleted=is_deleted))
+                if not is_deleted:
+                    previous = time_stamp
+                    lap_number += 1
         race = SimpleNamespace(
+            current_heat=RHUtils.HEAT_ID_NONE,
+            num_nodes=len(seats),
             race_status=RaceStatus.RACING,
             check_all_nodes_finished=lambda: False,
-            format=SimpleNamespace(race_time_sec=self.RACE_TIME_SEC, start_behavior=start_behavior),
-            results={'by_consecutives': [{'consecutives_raw': self.LEADER_TIME}, {'consecutives_raw': None}]},
-            node_laps={0: laps})
-        return Results.check_win_fastest_consecutive(race, 3, at_finish=True)['max_consideration']
+            format=SimpleNamespace(race_time_sec=self.RACE_TIME_SEC, start_behavior=start_behavior,
+                lap_grace_sec=grace, win_condition=RHRace.WinCondition.FASTEST_CONSECUTIVE,
+                team_racing_mode=RHRace.RacingMode.INDIVIDUAL),
+            node_laps=node_laps,
+            get_active_laps=lambda: {seat: [lap for lap in laps if not lap.deleted]
+                                     for seat, laps in node_laps.items()})
+        profile = SimpleNamespace(frequencies=json.dumps(
+            {'b': ['R'] * len(seats), 'c': list(range(1, len(seats) + 1)), 'f': [5658] * len(seats)}))
+        race.results = Results.calc_leaderboard(server.RaceContext, current_race=race, current_profile=profile)
+        return Results.check_win_fastest_consecutive(race, 3, at_finish=True).get('max_consideration')
 
     def test_waits_while_a_pilot_can_still_beat_the_leader(self):
         # two laps of 14 s behind them, 2 s into the third: 45 - 28 - 2 = 15 s left to take the lead
-        self.assertEqual(self.wait_for(30000, 44000, 58000), 15000)
+        self.assertEqual(self.wait_for(self.LEADER, (30000, 44000, 58000)), 15000)
 
     def test_start_crossing_is_not_a_timed_lap(self):
         # holeshot and one lap: the lap in progress is only the second, so there is nothing to wait for
-        self.assertEqual(self.wait_for(30000, 58000), 0)
+        self.assertEqual(self.wait_for(self.LEADER, (30000, 58000)), 0)
 
     def test_first_crossing_counts_with_first_lap_start(self):
-        # both crossings are laps: 45 - (30 + 14) - 16 is already past
-        self.assertEqual(self.wait_for(30000, 44000, start_behavior=RHRace.StartBehavior.FIRST_LAP), 0)
-        self.assertEqual(self.wait_for(14000, 28000, start_behavior=RHRace.StartBehavior.FIRST_LAP), 0)
-        self.assertEqual(self.wait_for(44000, 58000, start_behavior=RHRace.StartBehavior.FIRST_LAP), 0)
-        self.assertEqual(self.wait_for(30000, 44000, 58000, start_behavior=RHRace.StartBehavior.FIRST_LAP), 15000)
+        leader = (15000, 30000, 45000)
+        first_lap = RHRace.StartBehavior.FIRST_LAP
+        self.assertEqual(self.wait_for(leader, (30000, 44000, 58000), start_behavior=first_lap), 15000)
+        self.assertEqual(self.wait_for(leader, (30000, 46000), start_behavior=first_lap), 0)
 
     def test_deleted_crossings_are_ignored(self):
-        self.assertEqual(self.wait_for(30000, 44000, 58000, 59000, deleted=(59000,)), 15000)
+        self.assertEqual(self.wait_for(self.LEADER, (30000, 44000, 58000, 59000),
+                                       deleted=((1, 59000),)), 15000)
 
     def test_no_wait_when_the_leader_is_out_of_reach(self):
-        self.assertEqual(self.wait_for(10000, 35000, 58000), 0)
+        self.assertEqual(self.wait_for(self.LEADER, (10000, 35000, 58000)), 0)
+
+    def test_leader_does_not_wait_for_own_lap(self):
+        self.assertEqual(self.wait_for((5000, 25000, 45000), (5000,)), 0)
+        self.assertEqual(self.wait_for(self.LEADER, ()), 0)
+
+    def test_leader_short_of_laps_can_be_passed_on_lap_count(self):
+        # leader has two laps; a third lap ranks higher whatever its time
+        self.assertIsNone(self.wait_for((5000, 25000, 45000), (5000, 30000, 55000)))
+
+    def test_leader_short_of_laps_can_be_passed_on_time(self):
+        # leader has two laps (40 s), the chaser can do two in less. The leader's third lap would
+        # win it back however long it takes, so neither can be declared early
+        self.assertIsNone(self.wait_for((5000, 25000, 45000), (30000, 55000)))
+
+    def test_leader_gets_to_answer_a_pilot_who_can_pass(self):
+        # the chaser needs 0.5 s, the leader's lap in progress stays fast enough for 1 s
+        self.assertEqual(self.wait_for(self.LEADER, (15500, 37000, 58000)), 1000)
+
+    def test_wait_does_not_outlast_the_grace_period(self):
+        seats = (self.LEADER, (30000, 44000, 58000))
+        self.assertIsNone(self.wait_for(*seats, grace=10))
+        self.assertIsNone(self.wait_for(*seats, grace=0))
+        self.assertEqual(self.wait_for(*seats, grace=20), 15000)
 
 if __name__ == '__main__':
     unittest.main()
