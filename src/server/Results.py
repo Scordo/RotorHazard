@@ -1769,12 +1769,19 @@ def check_win_fastest_consecutive(raceObj, consecutivesCount, **kwargs):
             fast_consecutives = leaderboard[0]['consecutives_raw']
 
             if fast_consecutives and fast_consecutives > 0: # must have recorded time (otherwise impossible to set bounds)
+                race_format = raceObj.format
                 max_node_consideration = 0
                 for node in raceObj.node_laps:
-                    laps = raceObj.node_laps[node]
-                    if len(laps) >= (consecutivesCount - 1):
-                        last_laps = sum([data.lap_time for data in laps[-consecutivesCount:]])
-                        max_node_consideration = max(max_node_consideration, (fast_consecutives - last_laps))
+                    crossings = [lap for lap in raceObj.node_laps[node] if not lap.deleted]
+                    # the first crossing is only a lap with a first-lap start
+                    laps = crossings if race_format.start_behavior == StartBehavior.FIRST_LAP else crossings[1:]
+                    # the lap in progress completes a set together with the laps before it
+                    prior_count = consecutivesCount - 1
+                    if crossings and len(laps) >= prior_count:
+                        prior_time = sum(lap.lap_time for lap in laps[len(laps) - prior_count:])
+                        time_in_lap = (race_format.race_time_sec * 1000) - crossings[-1].lap_time_stamp
+                        max_node_consideration = max(max_node_consideration,
+                                                     fast_consecutives - prior_time - time_in_lap)
 
                 return {
                     'status': WinStatus.NONE,

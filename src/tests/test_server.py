@@ -7,6 +7,7 @@ import json
 import sqlite3
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 import gevent
 from datetime import datetime
@@ -43,6 +44,8 @@ from RHUI import UIField, UIFieldType
 from eventmanager import Evt
 from Database import LapSource
 from RHRace import RaceStatus
+import RHRace
+import Results
 import frequencies
 import calibration
 
@@ -1444,6 +1447,51 @@ class ServerTest(unittest.TestCase):
         # no pilot is named, so the per-pilot tokens have no data
         text = RHData.doReplace(server.RHAPI, 'Laps %LAP_COUNT% place %POSITION_CALL% done', {}, False)
         self.assertEqual(text, 'Laps  place  done')
+
+class FastestConsecutiveFinishTest(unittest.TestCase):
+    '''How long to wait at the end of the race before a fastest-3-consecutive winner is declared.'''
+
+    RACE_TIME_SEC = 60
+    LEADER_TIME = 45000
+
+    def wait_for(self, *crossings, start_behavior=RHRace.StartBehavior.HOLESHOT, deleted=()):
+        '''Wait in ms, for one seat with crossings at the given race times (ms).'''
+        laps = []
+        previous = 0
+        for time_stamp in crossings:
+            is_deleted = time_stamp in deleted
+            laps.append(RHRace.Crossing(lap_time_stamp=time_stamp, lap_time=time_stamp - previous,
+                                        deleted=is_deleted))
+            if not is_deleted:
+                previous = time_stamp
+        race = SimpleNamespace(
+            race_status=RaceStatus.RACING,
+            check_all_nodes_finished=lambda: False,
+            format=SimpleNamespace(race_time_sec=self.RACE_TIME_SEC, start_behavior=start_behavior),
+            results={'by_consecutives': [{'consecutives_raw': self.LEADER_TIME}, {'consecutives_raw': None}]},
+            node_laps={0: laps})
+        return Results.check_win_fastest_consecutive(race, 3, at_finish=True)['max_consideration']
+
+    def test_waits_while_a_pilot_can_still_beat_the_leader(self):
+        # two laps of 14 s behind them, 2 s into the third: 45 - 28 - 2 = 15 s left to take the lead
+        self.assertEqual(self.wait_for(30000, 44000, 58000), 15000)
+
+    def test_start_crossing_is_not_a_timed_lap(self):
+        # holeshot and one lap: the lap in progress is only the second, so there is nothing to wait for
+        self.assertEqual(self.wait_for(30000, 58000), 0)
+
+    def test_first_crossing_counts_with_first_lap_start(self):
+        # both crossings are laps: 45 - (30 + 14) - 16 is already past
+        self.assertEqual(self.wait_for(30000, 44000, start_behavior=RHRace.StartBehavior.FIRST_LAP), 0)
+        self.assertEqual(self.wait_for(14000, 28000, start_behavior=RHRace.StartBehavior.FIRST_LAP), 0)
+        self.assertEqual(self.wait_for(44000, 58000, start_behavior=RHRace.StartBehavior.FIRST_LAP), 0)
+        self.assertEqual(self.wait_for(30000, 44000, 58000, start_behavior=RHRace.StartBehavior.FIRST_LAP), 15000)
+
+    def test_deleted_crossings_are_ignored(self):
+        self.assertEqual(self.wait_for(30000, 44000, 58000, 59000, deleted=(59000,)), 15000)
+
+    def test_no_wait_when_the_leader_is_out_of_reach(self):
+        self.assertEqual(self.wait_for(10000, 35000, 58000), 0)
 
 if __name__ == '__main__':
     unittest.main()
